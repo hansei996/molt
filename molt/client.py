@@ -254,6 +254,14 @@ class WardenClient:
             "POST", "/wake", {"mac": mac, "host": host, "prefix_len": prefix_len}
         )
 
+    def wake_shell(self, shell: str) -> Dict[str, Any]:
+        """让账本所在的那台机器给某台壳发魔术封包。
+
+        与 `wake(mac=…)` 的差别只有一处：MAC 由账本查，调用方不用自己记。
+        「人去叫醒另一台」这条路走到最后永远是这一个 HTTP 请求。
+        """
+        return self._request("POST", "/wake", {"shell": shell})
+
     def shells(self) -> Dict[str, Dict[str, Any]]:
         return self._request("GET", "/shells").get("shells", {})
 

@@ -1367,3 +1367,17 @@ molt policy set --id morning-home --source desktop-h2kgiao \
 
 不带参数的 `/molt off` 仍然是另一件事：**我刚离开的那台关不关**（那张旧票）。
 
+
+
+## 用一句话叫醒另一台机器（2026-11-27 起）
+
+只要 `molt_command.json` 里 `llm_tool_enabled: true`，你就不用记命令：
+
+> 去把电脑打开
+> 帮我把 Windows 叫醒
+> 那台台式机弄起来
+
+它会先看账本：醒着就说「已经在跑了（心跳 N 秒前）」，没有 MAC 就说叫不醒，
+刚叫过就说再等几秒。**它不会关机** —— 关机仍然要 `/molt shutdown` 再回一句确认。
+
+想关掉这个能力：把 `llm_tool_enabled` 改回 `false` 并重载插件。

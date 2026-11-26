@@ -917,6 +917,58 @@ class MoltControlPlugin(Star):
         )
         return reply.text
 
+    @filter.llm_tool(name="molt_wake_machine")
+    async def molt_wake_machine(self, event: AstrMessageEvent, target: str = "") -> str:
+        """把另一台机器叫醒（开机）。只能叫醒，不能关机。
+
+        什么时候用它：主人说「去把电脑打开」「叫醒 Windows」「把那台台式机弄起来」
+        这种话，而你确认他指的是账本里的另一台机器。
+
+        它做的事只有一件：让账本所在的那台机器发一个魔术封包（Wake-on-LAN）。
+        下发之前会先看账本：那台已经在报心跳就不再发；没有登记 MAC 就明说叫不醒；
+        同一台 60 秒内不重复发。
+
+        **它不会关机、不会搬家、不会改任何策略。** 关机永远要主人 confirm 一张票。
+
+        Args:
+            target(string): 要叫醒哪台。可以写账本里的壳名（如 desktop-h2kgiao）、
+                编号、唯一前缀，或者「电脑」「nas」这种按角色指代的说法。
+                留空表示让主人自己说清楚。
+        """
+        if self._mover is None:
+            return "这台壳上没有迁徙配置，我操作不了别的机器。"
+        try:
+            cfg = self._mover.settings()
+        except Exception as exc:  # noqa: BLE001
+            return f"迁徙配置读不出来：{exc}。我没动任何东西。"
+        if not cfg.llm_tool_enabled:
+            return (
+                "模型还不能替你做这件事（`molt_command.json` 里 `llm_tool_enabled` 是 false）。"
+                "这不是故障，是默认的关。"
+            )
+        from . import machine_tools
+
+        from molt.client import WardenClient
+
+        client = WardenClient(cfg.warden_url, cfg.warden_token)
+        try:
+            status = client.status() or {}
+        except Exception as exc:  # noqa: BLE001
+            return f"账本读不到：{exc}。我没动任何东西。"
+        state = machine_tools.WakeState(
+            Path(__file__).resolve().parent / machine_tools.STATE_FILENAME
+        )
+        try:
+            sent, text = await asyncio.to_thread(
+                machine_tools.wake, status, client, target, state=state
+            )
+        except Exception as exc:  # noqa: BLE001
+            return f"叫醒这一步出错了：{exc}"
+        logger.info(
+            "[Molt] 工具唤机：target=%r 发出=%s", target or "(未指定)", sent
+        )
+        return text
+
     @filter.on_astrbot_loaded()
     async def on_astrbot_loaded(self) -> None:
         """AstrBot 起完了 —— 这时候才有一个真正在跑的事件循环。
