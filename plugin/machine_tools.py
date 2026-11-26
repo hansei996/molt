@@ -182,6 +182,40 @@ def decide(
     )
 
 
+def cooldown_left(
+    last: Dict[str, float], key: str, *, seconds: float, now: Optional[float] = None
+) -> int:
+    """这个动作还要等几秒。0 表示现在就可以做。
+
+    `last` 就是 `WakeState.load()` 出来的那张表 —— 它只是一个"名字 → 时间"的
+    字典，唤醒、搬家、关机可以共用同一个文件，靠 key 前缀区分。
+    """
+    moment = float(now if now is not None else time.time())
+    stamp = float((last or {}).get(str(key)) or 0.0)
+    if not stamp:
+        return 0
+    waited = moment - stamp
+    if waited >= float(seconds):
+        return 0
+    return int(float(seconds) - waited)
+
+
+def power_problem(status: Dict[str, Any], target: str) -> str:
+    """这台机器能不能被关。返回 `""` 表示可以。
+
+    唯一的硬不变量在账本那边（`warden.request_power` 也会拒），这里提前拦一次
+    只是为了让模型拿到一句能转述给人听的话，而不是一个 HTTP 400。
+    """
+    attrs = ((status or {}).get("shells") or {}).get(str(target)) or {}
+    role = str(attrs.get("role") or "").strip().lower()
+    if role == "nas":
+        return (
+            f"{target} 的 role 是 nas —— 它是账本所在的那台机器。"
+            "关掉它之后，别的壳再也读不到鱼在哪，整条链会停在「谁也不知道」上。"
+        )
+    return ""
+
+
 class WakeState:
     """记住"最后一次叫某台是什么时候"。原子写，读坏了当没有。"""
 

@@ -166,3 +166,38 @@ def test_the_tool_is_registered_with_a_parseable_docstring():
 
 def test_state_file_name_is_the_one_the_plugin_uses():
     assert mt.STATE_FILENAME == "wake_state.json"
+
+# -- 另外两件：搬家与关机 -------------------------------------------------------
+
+
+def test_power_problem_refuses_the_ledger_host():
+    assert mt.power_problem(_status(), "ugreen-776b-8b7896df")
+    assert mt.power_problem(_status(), "desktop-h2kgiao") == ""
+
+
+def test_cooldown_left_counts_down_then_releases():
+    assert mt.cooldown_left({}, "migrate", seconds=300.0, now=1000.0) == 0
+    assert mt.cooldown_left({"migrate": 900.0}, "migrate", seconds=300.0, now=1000.0) == 200
+    assert mt.cooldown_left({"migrate": 900.0}, "migrate", seconds=300.0, now=1200.0) == 0
+
+
+def test_the_three_tools_are_registered_and_parseable():
+    source = (REPO / "plugin" / "main.py").read_text(encoding="utf-8")
+    for name in ("molt_wake_machine", "molt_migrate_now", "molt_shutdown_shell"):
+        marker = f'@filter.llm_tool(name="{name}")'
+        assert marker in source
+        start = source.index(marker)
+        doc = source[start : start + 4200]
+        assert "Args:" in doc, name
+        assert "target(string):" in doc, name
+
+
+def test_the_migrate_tool_goes_through_confirm_not_a_shortcut():
+    source = (REPO / "plugin" / "main.py").read_text(encoding="utf-8")
+    start = source.index('@filter.llm_tool(name="molt_migrate_now")')
+    block = source[start : start + 6000]
+    assert 'self._mover.handle("confirm")' in block
+    # 不给它绕开"叫不醒就不搬"的机会：这个工具里不该直接起子进程。
+    assert "run_plan(" not in block
+    assert "Popen(" not in block
+

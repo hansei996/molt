@@ -969,6 +969,142 @@ class MoltControlPlugin(Star):
         )
         return text
 
+    @filter.llm_tool(name="molt_migrate_now")
+    async def molt_migrate_now(self, event: AstrMessageEvent, target: str = "") -> str:
+        """现在就搬到另一台机器上。这是"真的动身"，不是提议。
+
+        什么时候用它：主人明确说了「搬去 Windows」「回 NAS」「去那台台式机上」，
+        并且你确认他就是要现在搬 —— 不是"以后再说"、不是"考虑一下"。
+
+        它会走和手动 `/molt go` + `/molt confirm` **完全相同**的那条路：
+        先按住源壳（drain）→ 热备 → 打包 → 上传账本 → 交还租约 → 目标壳落地。
+        中途叫不醒目标、没被接走、回滚失败，都会把鱼留在原来那台机器上。
+        **鱼不会死。**
+
+        代价要老实说：搬家期间有 1–4 分钟它不在线，QQ 上不会回消息。
+
+        Args:
+            target(string): 搬去哪台。可以写壳名（如 desktop-h2kgiao）、编号、
+                唯一前缀，或「电脑」「nas」这种按角色指代的说法。
+            reason(string): 一句话，为什么要搬。会写进账本的尝试记录。
+        """
+        if self._mover is None:
+            return "这台壳上没有迁徙配置，我不能搬。"
+        try:
+            cfg = self._mover.settings()
+        except Exception as exc:  # noqa: BLE001
+            return f"迁徙配置读不出来：{exc}。我没动任何东西。"
+        if not cfg.llm_tool_enabled:
+            return (
+                "模型还不能替你搬（`molt_command.json` 里 `llm_tool_enabled` 是 false）。"
+                "这不是故障，是默认的关。"
+            )
+        from . import machine_tools
+
+        from molt.client import WardenClient
+
+        client = WardenClient(cfg.warden_url, cfg.warden_token)
+        try:
+            status = client.status() or {}
+        except Exception as exc:  # noqa: BLE001
+            return f"账本读不到：{exc}。我没动任何东西。"
+        wanted, error = machine_tools.resolve_target(status, target)
+        if not wanted:
+            names = [t["name"] for t in machine_tools.target_list(status)]
+            return (error or "没说去哪台。") + "\n现在账本里有：" + "、".join(names)
+        if wanted == str(cfg.shell or "").strip().lower():
+            return f"我已经在 {wanted} 上了 —— 不用搬。"
+
+        state = machine_tools.WakeState(
+            Path(__file__).resolve().parent / "nl_actions.json"
+        )
+        left = machine_tools.cooldown_left(
+            state.load(), "migrate", seconds=300.0
+        )
+        if left:
+            return f"刚搬过（或者刚试过），再等 {left} 秒 —— 反复搬会把两边都吵醒。"
+
+        said = event.get_message_str() or ""
+        quote = said.strip()[:40]
+        reply = self._mover.request_move(
+            cfg,
+            target=wanted,
+            reason=str(reason or "主人让我现在搬").strip(),
+            source="utterance",
+            quote=quote,
+            said=said,
+        )
+        if not self._mover.has_proposal():
+            return reply.text
+        # 走的是与 `/molt confirm` **完全相同**的入口（`handle("confirm")`），
+        # 所以"叫不醒就不搬 / 没接走就回滚"这些判据一条都不会被绕过。
+        confirmed = self._mover.handle("confirm")
+        if not self._mover.has_pending():
+            return confirmed.text
+        state.mark("migrate")
+        logger.info("[Molt] 工具触发迁徙：target=%r", wanted)
+        return confirmed.text
+
+    @filter.llm_tool(name="molt_shutdown_shell")
+    async def molt_shutdown_shell(self, event: AstrMessageEvent, target: str = "") -> str:
+        """把一台机器关掉（只放一张会过期的票，不直接断电）。
+
+        什么时候用它：主人说「把 Windows 关了」「关掉那台台式机」「关机」，
+        而且你确认他说的是账本里的哪一台。
+
+        它做的事：往账本里放一张 15 分钟过期的「关机票」。
+        **票不会立刻执行** —— 那台机器上的守护进程只会在「鱼已经离开它、
+        且租约还回来」之后才执行关机；鱼还在它上面时，票只会躺着。
+        票过期了就等于没说。
+
+        两条不会发生的事：账本所在的那台（role=nas）永远拒绝关机；
+        这条路上不会自己搬家 —— 要搬请用 `molt_migrate_now`。
+
+        Args:
+            target(string): 关哪台。壳名 / 编号 / 唯一前缀 / 「电脑」「nas」都行。
+        """
+        if self._mover is None:
+            return "这台壳上没有迁徙配置，我操作不了别的机器。"
+        try:
+            cfg = self._mover.settings()
+        except Exception as exc:  # noqa: BLE001
+            return f"迁徙配置读不出来：{exc}。我没动任何东西。"
+        if not cfg.llm_tool_enabled:
+            return (
+                "模型还不能替你做这件事（`molt_command.json` 里 `llm_tool_enabled` 是 false）。"
+            )
+        from . import machine_tools
+
+        from molt.client import WardenClient
+
+        client = WardenClient(cfg.warden_url, cfg.warden_token)
+        try:
+            status = client.status() or {}
+        except Exception as exc:  # noqa: BLE001
+            return f"账本读不到：{exc}。我没动任何东西。"
+        wanted, error = machine_tools.resolve_target(status, target)
+        if not wanted:
+            names = [t["name"] for t in machine_tools.target_list(status)]
+            return (error or "没说关哪台。") + "\n现在账本里有：" + "、".join(names)
+        problem = machine_tools.power_problem(status, wanted)
+        if problem:
+            return problem
+        try:
+            client.request_power(
+                wanted, "shutdown", by=f"llm:{cfg.shell}"[:40]
+            )
+        except Exception as exc:  # noqa: BLE001
+            return f"关机票没放进去：{exc}"
+        if wanted == str(cfg.shell or "").strip().lower():
+            return (
+                f"票放进账本了，但不会现在生效 —— 我人还在这台机器上。"
+                f"等鱼搬走之后，它才会执行关机；15 分钟后票自己过期。"
+            )
+        return (
+            f"票放进账本了（15 分钟过期）。{wanted} 上的守护进程会在它下一次心跳时看到；"
+            "如果鱼还在那台机器上，它会等到搬走之后才关。"
+        )
+
     @filter.on_astrbot_loaded()
     async def on_astrbot_loaded(self) -> None:
         """AstrBot 起完了 —— 这时候才有一个真正在跑的事件循环。
