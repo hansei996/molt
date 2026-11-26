@@ -41,6 +41,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from .. import rescue
 from ..client import WardenClient
 
 DEFAULT_CONTAINER = "astrbot"
@@ -275,6 +276,13 @@ class Settings:
     state_path: str = DEFAULT_STATE_PATH
     log_path: str = DEFAULT_LOG_PATH
     execute: bool = True
+    # ---- 鱼搁浅救援（2026-11-27 主人拍板选 B：自动接回）
+    rescue_enabled: bool = True
+    stranded_seconds: float = rescue.DEFAULT_STRANDED_SECONDS
+    rescue_cooldown: float = rescue.DEFAULT_RESCUE_COOLDOWN
+    rescue_retry_seconds: float = 300.0
+    data_dir: str = "/AstrBot/data"
+    python: str = "python3"
 
     @classmethod
     def load(cls, path: Optional[str]) -> "Settings":
@@ -324,6 +332,7 @@ def run_once(
     state: Dict[str, Any],
     sender: Optional[Callable[[str, str, str, Dict[str, Any]], bool]] = None,
     inspector: Optional[Callable[[str], Dict[str, Any]]] = None,
+    runner: Optional[Callable[..., Any]] = None,
     quiet: bool = False,
 ) -> List[Alert]:
     """看一轮：读 docker、读账本、读 flag，把该喊的喊出去。"""
@@ -348,6 +357,45 @@ def run_once(
         shell=settings.shell,
         ledger_error=ledger_error,
     )
+
+    # 鱼搁浅：账本说鱼在别人那儿、那人又不出声了 —— 这才是"需要接回来"的判据。
+    plan = None
+    if settings.rescue_enabled and ledger is not None:
+        try:
+            got = warden.backups() if hasattr(warden, "backups") else []
+        except Exception as e:  # noqa: BLE001 - 读不到备份就当作"没有备份"
+            got = []
+            if not quiet:
+                print(f"! 读不到备份列表（{type(e).__name__}: {e}）", flush=True)
+        plan = rescue.plan_rescue(
+            ledger,
+            shell=settings.shell,
+            backups=list(got or []),
+            stranded_seconds=settings.stranded_seconds,
+        )
+        if plan.should:
+            if container.get("running") is True:
+                # 这台机器上已经有容器在跑，而账本说鱼在别人那儿 = 已经双活。
+                # 这时候再恢复一次，是把"可能的两只"变成"确定的两只"。
+                plan = rescue.RescuePlan(
+                    False,
+                    "这台机器的容器正在跑，但账本说鱼在别处 —— 先弄清谁是真的，不覆盖",
+                    who=plan.who,
+                    generation=plan.generation,
+                )
+            else:
+                alerts.append(
+                    Alert(
+                        "fish-stranded",
+                        plan.reason,
+                        {
+                            "who": plan.who,
+                            "generation": plan.generation,
+                            "backup": plan.backup_name,
+                            "rpo_seconds": round(plan.rpo_seconds, 1),
+                        },
+                    )
+                )
 
     sent_keys: Dict[str, float] = dict(state.get("sent") or {})
     now = time.time()
@@ -388,7 +436,102 @@ def run_once(
     state["checked_at_readable"] = _now_text(now)
     for alert in delivered:
         _append_log(settings.log_path, f"{_now_text(now)} [{alert.kind}] {alert.message}")
+
+    if plan is not None and plan.should:
+        outcome = maybe_rescue(settings, plan, state, warden=warden, runner=runner, quiet=quiet)
+        if outcome:
+            _append_log(settings.log_path, f"{_now_text(now)} [fish-rescued] {outcome.message}")
+
     return delivered
+
+
+def _run(argv: List[str], timeout: float) -> tuple:
+    """跑一条命令，返回 (rc, 输出尾巴)。超时按 rc=124 处理。"""
+    try:
+        done = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        tail = ((done.stdout or "") + (done.stderr or "")).strip().splitlines()
+        return done.returncode, "\n".join(tail[-4:])
+    except subprocess.TimeoutExpired:
+        return 124, f"超时（{timeout:g} 秒）"
+    except OSError as e:
+        return 127, f"{type(e).__name__}: {e}"
+
+
+def maybe_rescue(
+    settings: Settings,
+    plan: "rescue.RescuePlan",
+    state: Dict[str, Any],
+    *,
+    warden: Any,
+    runner: Optional[Callable[..., Any]] = None,
+    quiet: bool = False,
+) -> Optional[Alert]:
+    """真的把鱼接回来：停容器 → recover → 起容器 → 记账。
+
+    三道次序不能换：**先停**（活着的那份数据不能被就地覆盖）、
+    **再 recover**（落位会检查 `-wal` 与目录）、**最后 start**。
+    """
+    now = time.time()
+    if now - float(state.get("last_rescue_at") or 0) < settings.rescue_cooldown:
+        if not quiet:
+            print("· 刚救援过，冷却中，这一轮不动", flush=True)
+        return None
+    if now - float(state.get("last_rescue_attempt_at") or 0) < settings.rescue_retry_seconds:
+        if not quiet:
+            print("· 上一次救援刚失败过，等一会儿再试", flush=True)
+        return None
+
+    run = runner or _run
+    steps: List[Dict[str, Any]] = []
+
+    rc, out = run(rescue.stop_argv(settings.container), 60)
+    steps.append({"step": "stop", "rc": rc, "out": out})
+    if rc not in (0, 1):  # docker stop 对"本来就没跑"返回 0；1 是别的错
+        kind = "fish-rescue-failed"
+        message = f"接不回来：停容器就失败了（rc={rc}）{out}"
+    else:
+        argv = rescue.recover_argv(
+            settings.python,
+            data_dir=settings.data_dir,
+            backup_name=plan.backup_name,
+            warden_url=settings.warden_url,
+            warden_token=settings.warden_token,
+        )
+        rc2, out2 = run(argv, 300)
+        steps.append({"step": "recover", "rc": rc2, "out": out2})
+        if rc2 != 0:
+            kind = "fish-rescue-failed"
+            message = f"接不回来：recover 失败（rc={rc2}）{out2}"
+        else:
+            rc3, out3 = run(rescue.start_argv(settings.container), 120)
+            steps.append({"step": "start", "rc": rc3, "out": out3})
+            if rc3 != 0:
+                kind = "fish-rescue-failed"
+                message = f"记忆落位了，但容器起不来（rc={rc3}）{out3}"
+            else:
+                kind = "fish-rescued"
+                message = rescue.announce_text(plan, shell=settings.shell)
+
+    ok = True
+    try:
+        warden.alert(kind, message, shell=settings.shell, detail={"plan": plan.__dict__, "steps": steps})
+    except Exception as e:  # noqa: BLE001 - 账本写不进去也要留本地日志
+        ok = False
+        if not quiet:
+            print(f"! 救援结果没写进账本（{type(e).__name__}: {e}）", flush=True)
+
+    state["last_rescue_attempt_at"] = now
+    state["last_rescue"] = {"kind": kind, "at": now, "steps": steps, "delivered": ok}
+    if kind == "fish-rescued":
+        state["last_rescue_at"] = now
+    return Alert(kind, message, {"steps": steps})
 
 
 def _append_log(path: str, line: str) -> None:
